@@ -2009,3 +2009,471 @@ This test runs in the CI pipeline before every production deployment.
 *Document prepared for Sri Manakula Vinayagar Devasthanam engineering team.*  
 *This document covers backend architecture only. Frontend implementation is a separate project and scope.*  
 *All business rules in this document supersede any prior verbal or informal specifications.*
+
+---
+
+## 22. 80G Income Tax Exemption — Post-Payment Flow
+
+### 22.1 Overview
+
+Every successful E-Undiyal (donation) payment must immediately communicate to the donor that their contribution qualifies for an **Income Tax deduction under Section 80G of the Income Tax Act, 1961**. The certificate delivery method depends on whether the donor is physically present in Pondicherry, located elsewhere in India, or residing abroad.
+
+This flow is **fully managed by the backend**. The frontend only renders what the API returns.
+
+---
+
+### 22.2 Immediate Post-Payment Response
+
+**Trigger:** `payment.captured` webhook received and verified for an E-Undiyal transaction.
+
+As part of the `complete_donation()` service call, the API response and all notifications must include the following **80G notice**:
+
+```
+"This donation qualifies for an Income Tax deduction under Section 80G
+ of the Income Tax Act, 1961. Sri Manakula Vinayagar Devasthanam is a
+ registered charitable institution. Your 80G tax exemption certificate
+ will be issued against this donation.
+
+ Reference Number: SMV-EU-YYYY-NNNN
+ Amount: ₹{amount}
+ Date: {date}"
+```
+
+**Frontend display requirement (backend instruction):**
+
+The `complete_donation` API response must include:
+
+```json
+{
+  "transaction_id": "<uuid>",
+  "transaction_reference": "SMV-EU-2026-0042",
+  "status": "success",
+  "amount_paise": 500000,
+  "amount_display": "₹5,000",
+  "tax_certificate": {
+    "eligible": true,
+    "section": "80G — Income Tax Act, 1961",
+    "institution_name": "Sri Manakula Vinayagar Devasthanam",
+    "registration_number": "<80G registration number>",
+    "message": "This donation qualifies for Income Tax exemption under Section 80G. Your certificate will be issued and delivered based on your location preference.",
+    "next_step": "Please confirm your certificate delivery preference."
+  },
+  "certificate_status": "pending_details"
+}
+```
+
+**SMS sent to donor immediately:**
+
+```
+Sri Manakula Vinayagar Devasthanam — Thank you for your generous donation of
+₹{amount} (Ref: SMV-EU-2026-0042).
+
+Your donation qualifies for Income Tax exemption under Section 80G of the
+Income Tax Act, 1961.
+
+To receive your 80G certificate, please visit: {certificate_preference_link}
+```
+
+**Email sent to donor (if email provided):**
+
+Subject: `80G Tax Exemption Certificate — Donation Receipt [SMV-EU-2026-0042]`
+
+Body includes:
+- Donation amount and date
+- 80G registration number of the temple
+- Clear statement: *"This donation is eligible for deduction under Section 80G of the Income Tax Act, 1961"*
+- Link to submit delivery preference
+- Temple's address and contact for queries
+
+---
+
+### 22.3 Certificate Delivery — Location-Based Routing
+
+After payment confirmation, the donor is prompted to select their location type. The backend routes the certificate delivery accordingly.
+
+**API endpoint:** `POST /api/v1/e-undiyal/{transaction_id}/certificate-preference`
+
+**Request body:**
+```json
+{
+  "donor_location_type": "local" | "domestic" | "international",
+  "donor_address": {
+    "full_name": "string",
+    "door_no": "string",
+    "street": "string",
+    "city": "string",
+    "state": "string",
+    "pincode": "string",
+    "country": "string",
+    "phone": "string",
+    "pan_number": "string (optional but encouraged for 80G)"
+  }
+}
+```
+
+---
+
+#### Case 1 — Donor is in Pondicherry (Local)
+
+**`donor_location_type: "local"`**
+
+**Backend action:**
+- Set `delivery_mode = "in_person"`
+- Set `certificate_status = "processing"`
+- No address required
+
+**Response message to donor:**
+
+```
+Your 80G tax exemption certificate is being prepared.
+
+Please visit the temple office with:
+  • Your original payment receipt (or this SMS/email as proof)
+  • A valid government-issued photo ID (Aadhaar / PAN / Passport)
+
+Temple Office: Sri Manakula Vinayagar Devasthanam, Puducherry — 605 001
+Office Hours: Monday to Saturday, 9:00 AM to 5:00 PM
+
+Your certificate number: SMV-80G-2026-NNNN will be ready within 3 working days.
+Please call +91-XXXXXXXXXX before visiting to confirm availability.
+```
+
+**SMS:**
+```
+Your 80G certificate (SMV-80G-2026-NNNN) will be ready for in-person collection
+at the temple office. Office hrs: 9AM–5PM, Mon–Sat. Bring photo ID.
+Queries: +91-XXXXXXXXXX
+```
+
+---
+
+#### Case 2 — Donor is in India but outside Pondicherry (Domestic)
+
+**`donor_location_type: "domestic"`**
+
+**Backend validation:**
+- `donor_address` is **mandatory**
+- `pincode` must be exactly 6 digits
+- `pan_number` format validated: `[A-Z]{5}[0-9]{4}[A-Z]{1}` (PAN is strongly recommended for 80G claim; backend should warn if not provided but not block)
+- `state` must be a valid Indian state name
+
+**Backend action:**
+- Set `delivery_mode = "courier"`
+- Store full address in `donor_address` JSONB column
+- Set `certificate_status = "processing"`
+
+**Response message to donor:**
+
+```
+Your 80G tax exemption certificate will be dispatched to the following address
+via registered courier:
+
+  {full_name}
+  {door_no}, {street}
+  {city} — {pincode}
+  {state}, India
+
+Expected delivery: 7 to 10 working days from date of dispatch.
+
+You will receive a courier tracking number via SMS and email once dispatched.
+Certificate number: SMV-80G-2026-NNNN
+
+Note: Please ensure someone is available to receive the courier at the above
+address. The certificate is a legal document — do not share it unnecessarily.
+```
+
+**SMS:**
+```
+Your 80G certificate will be dispatched to {city} — {pincode} via courier
+within 7–10 working days. Tracking ID will be sent once dispatched.
+Ref: SMV-EU-2026-0042
+```
+
+---
+
+#### Case 3 — Donor is Outside India (International / NRI)
+
+**`donor_location_type: "international"`**
+
+**Backend validation:**
+- `donor_address` is **mandatory**
+- `country` must not be "India"
+- `phone` should be in E.164 international format
+- PAN number is optional (NRIs may not have Indian PAN)
+
+**Backend action:**
+- Set `delivery_mode = "courier"`
+- Store full international address in `donor_address` JSONB column
+- Set `certificate_status = "processing"`
+
+**Response message to donor:**
+
+```
+Your 80G tax exemption certificate will be dispatched to your international
+address via registered international courier:
+
+  {full_name}
+  {door_no}, {street}, {city}
+  {country}
+
+Expected delivery: 10 to 21 working days from date of dispatch.
+(Delivery time varies by country and customs processing.)
+
+A courier tracking number will be sent to your registered phone and email
+once dispatched.
+
+Certificate number: SMV-80G-2026-NNNN
+
+For international donors: This certificate is issued under Section 80G of the
+Indian Income Tax Act, 1961. For tax benefit eligibility in your country of
+residence, please consult a local tax advisor.
+```
+
+**SMS:**
+```
+Your 80G certificate will be dispatched to {country} via international courier.
+Delivery: 10–21 working days. Tracking will be shared via SMS & email.
+Ref: SMV-EU-2026-0042
+```
+
+---
+
+### 22.4 Certificate Delivery Status Lifecycle
+
+```
+Donation Payment Confirmed
+          │
+          ▼
+  certificate_status = "pending_details"
+  (Donor prompted to submit delivery preference)
+          │
+          ▼ (Donor submits preference)
+  certificate_status = "processing"
+  (Admin team prepares the certificate)
+          │
+          ▼ (Admin issues certificate via CMS)
+  certificate_status = "ready"
+  (PDF generated, stored in Supabase Storage)
+  (Donor notified with download link + dispatch ETA)
+          │
+     ┌────┴────────────────────────────────────┐
+     │                                         │
+     ▼ (in_person)                             ▼ (courier)
+  Donor collects at temple               certificate_status = "dispatched"
+  Admin marks: "collected"               (Tracking ID sent to donor)
+  certificate_status = "delivered"              │
+                                               ▼
+                                    certificate_status = "delivered"
+                                    (After courier confirmation)
+```
+
+### 22.5 Admin Certificate Management
+
+The CMS provides the admin panel to manage the certificate queue:
+
+| Admin Action | CMS Route | Who Can Do It |
+|-------------|-----------|---------------|
+| View all pending certificates | `GET /admin/certificates?status=processing` | admin, super_admin |
+| Issue certificate (generate PDF) | `POST /admin/certificates/{id}/issue` | admin, super_admin |
+| Mark dispatched (add tracking) | `POST /admin/certificates/{id}/dispatch` | admin, super_admin |
+| Mark collected (in-person) | `POST /admin/certificates/{id}/collected` | admin, super_admin |
+| Download certificate PDF | `GET /admin/certificates/{id}/download` | admin, super_admin |
+
+**Certificate PDF content (generated by backend):**
+
+```
+Sri Manakula Vinayagar Devasthanam
+[Temple Logo]
+Puducherry — 605 001
+
+80G TAX EXEMPTION CERTIFICATE
+
+Certificate Number: SMV-80G-2026-NNNN
+Date of Issue: DD/MM/YYYY
+
+This is to certify that:
+
+Donor Name:     {full_name}
+PAN Number:     {pan_number or "Not Provided"}
+Phone:          {phone}
+Email:          {email or "Not Provided"}
+
+has made a charitable donation of ₹{amount} (Rupees {amount_in_words} only)
+on {donation_date} via reference number {transaction_reference}.
+
+This donation is eligible for deduction under Section 80G of the
+Income Tax Act, 1961.
+
+80G Registration Number: {temple_80g_registration_number}
+Validity: Financial Year YYYY–YYYY
+
+Authorised Signatory
+Executive Officer
+Sri Manakula Vinayagar Devasthanam
+```
+
+---
+
+## 23. Total Infrastructure Cost — Production Architecture
+
+### 23.1 What Needs to Be Purchased
+
+The following table lists every service required for the production backend to operate. All prices are as of June 2026.
+
+---
+
+### 23.2 One-Time Setup Costs
+
+| Item | Purpose | Estimated Cost | Remarks |
+|------|---------|---------------|---------|
+| **DLT Registration (MSG91/Airtel)** | Mandatory for sending bulk SMS in India (TRAI regulation) | ₹5,000 – ₹8,000 | One-time. Required before any SMS can be sent to devotees. Apply at https://www.trai.gov.in |
+| **SMS Template Approval (DLT)** | Each SMS template must be individually approved | ₹0 – ₹500 | Usually free; small fee on some operators. Estimate 10 templates |
+| **Domain Name** (`smvd.in` or similar) | Production API domain | ₹800 – ₹1,500/year | If not already owned. Renewal annually |
+| **Razorpay KYC / Live Account** | Activate live payment mode | ₹0 | Free to activate. Requires temple GST, PAN, bank details. Submit at razorpay.com |
+| **SSL Certificate** | HTTPS for API | ₹0 | Auto-managed by Cloudflare (free) |
+
+**One-Time Total: ₹6,000 – ₹10,000**
+
+---
+
+### 23.3 Monthly Recurring Costs
+
+#### Tier 1 — Core Infrastructure (Mandatory)
+
+| Service | Plan | Monthly Cost (USD) | Monthly Cost (INR ~₹83/USD) | What You Get |
+|---------|------|-------------------|-----------------------------|-------------|
+| **Railway.app** (Backend hosting) | Hobby → Pro | $5 – $20 | ₹415 – ₹1,660 | FastAPI backend hosting. Hobby plan sufficient for low-medium traffic. Upgrade to Pro ($20) if concurrent users exceed 50 |
+| **Supabase** (Database + Auth + Storage) | **Pro** | $25 | ₹2,075 | PostgreSQL + Auth + Storage + **daily backups** + 100K MAU. **Pro is mandatory** — Free plan has no backups and limited connections |
+| **Razorpay** (Payment gateway) | Transaction-based | 2% per transaction | Varies | No monthly fee. 2% of each booking/donation amount. International cards: 3% |
+| **Cloudflare** (CDN + DDoS + WAF) | Free | $0 | ₹0 | DDoS protection, CDN, SSL. Free tier sufficient for this project |
+
+**Core Monthly Total: $30 – $45 (₹2,490 – ₹3,735)**
+
+---
+
+#### Tier 2 — Communication Services
+
+| Service | Plan | Monthly Cost | What You Get |
+|---------|------|-------------|-------------|
+| **MSG91** (SMS — OTP + Notifications) | Pay-as-you-go | ₹0.20 – ₹0.45 per SMS | Transactional SMS for OTP, booking confirmation, certificate dispatch. Estimate 500 SMS/month = ₹100 – ₹225/month |
+| **Resend** (Email — receipts + 80G certs) | Free → Pro | $0 – $20 | Free: 3,000 emails/month. Pro ($20/month): 50,000 emails. Start with Free; upgrade when volume exceeds 3,000/month |
+
+**Communication Monthly Total: ₹100 – ₹1,800 (depending on volume)**
+
+---
+
+#### Tier 3 — Monitoring and Operations
+
+| Service | Plan | Monthly Cost | What You Get |
+|---------|------|-------------|-------------|
+| **Sentry** (Error tracking) | Free → Team | $0 – $26 | Free: 5,000 errors/month (sufficient for initial launch). Team ($26/month) if error volume exceeds limit |
+| **UptimeRobot** (Uptime monitoring) | Free | $0 | 50 monitors, 5-minute checks, email alerts. Free tier is sufficient |
+| **GitHub** (Source control + CI/CD) | Free | $0 | Unlimited public + private repos. 2,000 CI/CD minutes/month (free). Sufficient for this team size |
+
+**Monitoring Monthly Total: $0 (free tier sufficient at launch)**
+
+---
+
+### 23.4 Monthly Cost Summary
+
+| Category | Low Estimate (INR) | High Estimate (INR) | Notes |
+|----------|-------------------|---------------------|-------|
+| Core Infrastructure | ₹2,490 | ₹3,735 | Railway + Supabase + Razorpay fixed costs |
+| Razorpay Fees (variable) | ₹1,000 | ₹10,000+ | Depends on booking and donation volume |
+| SMS (MSG91) | ₹100 | ₹500 | Depends on transaction volume |
+| Email (Resend) | ₹0 | ₹1,660 | Free up to 3,000/month |
+| Monitoring (Sentry + UptimeRobot) | ₹0 | ₹2,158 | Free tier covers launch period |
+| Domain renewal | ₹67 | ₹125 | ₹800–1,500 amortised monthly |
+| **TOTAL MONTHLY (Fixed)** | **~₹2,700** | **~₹8,200** | Excluding variable Razorpay fees |
+| **TOTAL MONTHLY (with Razorpay est.)** | **~₹3,700** | **~₹18,200** | Depends on revenue volume |
+
+---
+
+### 23.5 Annual Cost Estimate
+
+| Period | Low Estimate (INR) | High Estimate (INR) |
+|--------|-------------------|---------------------|
+| One-time setup | ₹6,000 | ₹10,000 |
+| Monthly × 12 (fixed only) | ₹32,400 | ₹98,400 |
+| **Year 1 Total** | **~₹38,400** | **~₹1,08,400** |
+
+> Razorpay fees are excluded from annual totals as they are a percentage of revenue — not a fixed cost. At 2% per transaction, every ₹1,00,000 collected generates ₹2,000 in gateway fees.
+
+---
+
+### 23.6 Recommended Starting Configuration (Day 14 — Go-Live)
+
+Start with this configuration. Scale up only when usage demands it.
+
+| Service | Plan | Monthly Cost (INR) |
+|---------|------|-------------------|
+| Railway | Hobby ($5) | ₹415 |
+| Supabase | **Pro ($25)** — non-negotiable for backups | ₹2,075 |
+| Cloudflare | Free | ₹0 |
+| MSG91 | Pay-as-you-go | ₹100 – ₹300 |
+| Resend | Free (3K emails/month) | ₹0 |
+| Sentry | Free (5K errors/month) | ₹0 |
+| UptimeRobot | Free | ₹0 |
+| GitHub | Free | ₹0 |
+| **Starting Monthly Total** | | **~₹2,590 – ₹2,790** |
+
+---
+
+### 23.7 When to Scale Up (Triggers)
+
+| Metric | Current Plan Limit | Upgrade To | Cost Impact |
+|--------|-------------------|-----------|-------------|
+| Railway CPU > 80% consistently | Hobby (0.5 vCPU) | Pro ($20/month) | +₹1,245/month |
+| Supabase DB connections > 60 | Pro (60 connections) | Add connection pooling or Team plan | +₹0 (PgBouncer already included) |
+| SMS volume > 2,000/month | Pay-as-you-go | Negotiate bulk rate with MSG91 | ₹0.15/SMS at bulk |
+| Email > 3,000/month | Resend Free | Resend Pro ($20/month) | +₹1,660/month |
+| Errors > 5,000/month | Sentry Free | Sentry Team ($26/month) | +₹2,158/month |
+
+---
+
+### 23.8 Razorpay Fee Impact by Revenue
+
+| Monthly Revenue (INR) | Razorpay Fee (2%) | Net Revenue |
+|----------------------|-------------------|-------------|
+| ₹50,000 | ₹1,000 | ₹49,000 |
+| ₹1,00,000 | ₹2,000 | ₹98,000 |
+| ₹5,00,000 | ₹10,000 | ₹4,90,000 |
+| ₹10,00,000 | ₹20,000 | ₹9,80,000 |
+
+> Note: Razorpay offers negotiated rates below 2% for high-volume merchants. Once monthly GMV (Gross Merchandise Value) exceeds ₹5,00,000, contact Razorpay for a custom pricing discussion.
+
+---
+
+### 23.9 Total Budget Summary (Year 1)
+
+```
+One-Time Setup Costs:
+  DLT Registration (SMS)         ₹5,000 – ₹8,000
+  Domain Registration (1 year)   ₹800 – ₹1,500
+  ─────────────────────────────────────────────
+  One-Time Total                 ₹5,800 – ₹9,500
+
+Monthly Fixed Costs (×12):
+  Railway Hobby                  ₹415/month × 12 = ₹4,980
+  Supabase Pro                   ₹2,075/month × 12 = ₹24,900
+  Communication (SMS + Email)    ₹300/month × 12 = ₹3,600
+  ─────────────────────────────────────────────
+  Annual Fixed Total             ₹33,480
+
+Variable Costs (payment gateway):
+  Razorpay 2% of revenue         Depends on bookings/donations
+
+─────────────────────────────────────────────────────────
+YEAR 1 TOTAL (excluding Razorpay variable fees):
+  Minimum: ₹5,800 + ₹33,480 = ₹39,280
+  Maximum: ₹9,500 + ₹50,000 = ₹59,500 (with upgrades)
+─────────────────────────────────────────────────────────
+```
+
+> **In simple terms:** Running this backend in production costs approximately **₹3,000 – ₹5,000 per month** in fixed infrastructure. Razorpay fees are an additional percentage of every transaction collected through the platform.
+
+---
+
+*Sections 22 and 23 added: June 2026*  
+*Section 22 covers the 80G Income Tax Exemption certificate delivery flow.*  
+*Section 23 covers the complete infrastructure cost breakdown for production deployment.*
